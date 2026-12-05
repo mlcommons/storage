@@ -17,13 +17,13 @@ import random
 import logging
 import threading
 import subprocess
-import re
 from typing import Dict, List, Optional, Tuple
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
+from kv_cache.bpftrace_histogram import parse_histograms
 from kv_cache.config import cfg
 from kv_cache.models import (
     ModelConfig, InferencePhase, GenerationMode, GENERATION_TIMING,
@@ -779,52 +779,13 @@ class IntegratedBenchmark:
             logger.warning(f"Raw output: {repr(output[:500])}")
             return {}
 
-        return self._parse_bpftrace_output(output)
+        try:
+            return self._parse_bpftrace_output(output)
+        except ValueError as exc:
+            logger.warning("Skipping invalid bpftrace capture: %s", exc)
+            return {}
 
-    def _parse_bpftrace_output(self, output: str) -> Dict:
-        """Parse bpftrace histogram output into structured dict."""
-        result = {}
-        current_hist = None
-        lines = output.split('\n')
-
-        for line in lines:
-            # Match histogram name like "@d2c_read_us:" or "@vfs_write_us:"
-            # bpftrace may prefix with newlines or spaces
-            hist_match = re.match(r'^\s*@(\w+):\s*$', line)
-            if hist_match:
-                current_hist = hist_match.group(1)
-                result[current_hist] = {'buckets': [], 'raw': []}
-                continue
-
-            # Match histogram bucket like "[128, 256)         5 |@@@@                |"
-            bucket_match = re.match(r'^\[(\d+),\s*(\d+)\)\s+(\d+)\s+\|', line)
-            if bucket_match and current_hist:
-                low = int(bucket_match.group(1))
-                high = int(bucket_match.group(2))
-                count = int(bucket_match.group(3))
-                result[current_hist]['buckets'].append({
-                    'range_us': [low, high],
-                    'count': count
-                })
-                result[current_hist]['raw'].append(line.rstrip())
-                continue
-
-            # Match single-value bucket like "[1M, 2M)           1 |@@@@                |"
-            bucket_match_k = re.match(r'^\[(\d+)([KM]),\s*(\d+)([KM])\)\s+(\d+)\s+\|', line)
-            if bucket_match_k and current_hist:
-                def parse_val(num, suffix):
-                    v = int(num)
-                    return v * 1024 if suffix == 'K' else v * 1048576
-                low = parse_val(bucket_match_k.group(1), bucket_match_k.group(2))
-                high = parse_val(bucket_match_k.group(3), bucket_match_k.group(4))
-                count = int(bucket_match_k.group(5))
-                result[current_hist]['buckets'].append({
-                    'range_us': [low, high],
-                    'count': count
-                })
-                result[current_hist]['raw'].append(line.rstrip())
-
-        return result
+    _parse_bpftrace_output = staticmethod(parse_histograms)
 
     @staticmethod
     def _hist_percentile(buckets: List[Dict], pct: float) -> Dict:
@@ -964,11 +925,14 @@ class IntegratedBenchmark:
         idle time characteristics observed during the benchmark run.
         """
         # ── Validate minimum required histograms ──
-        required = ['bssplit_read_kb', 'bssplit_write_kb']
-        for key in required:
-            if key not in trace_data or not trace_data[key].get('buckets'):
-                logger.warning(f"Missing {key} histogram; cannot generate fio workload")
-                return None
+        read_buckets = trace_data.get('bssplit_read_kb', {}).get('buckets', [])
+        write_buckets = trace_data.get('bssplit_write_kb', {}).get('buckets', [])
+        read_count = sum(b['count'] for b in read_buckets)
+        write_count = sum(b['count'] for b in write_buckets)
+        total_io = read_count + write_count
+        if not total_io:
+            logger.warning("No block-size samples; cannot generate fio workload")
+            return None
 
         # ── bssplit: convert histogram buckets to fio format ──
         def hist_to_bssplit(buckets: List[Dict]) -> str:
@@ -991,15 +955,12 @@ class IntegratedBenchmark:
                 parts.append(f"{size_str}/{pct}")
             return ":".join(parts) if parts else "4k/100"
 
-        read_bssplit = hist_to_bssplit(trace_data['bssplit_read_kb']['buckets'])
-        write_bssplit = hist_to_bssplit(trace_data['bssplit_write_kb']['buckets'])
+        read_bssplit = hist_to_bssplit(read_buckets)
+        write_bssplit = hist_to_bssplit(write_buckets)
         bssplit_line = f"{read_bssplit},{write_bssplit}"
 
         # ── rwmixread: from I/O count ratio ──
-        read_count = sum(b['count'] for b in trace_data['bssplit_read_kb']['buckets'])
-        write_count = sum(b['count'] for b in trace_data['bssplit_write_kb']['buckets'])
-        total_io = read_count + write_count
-        rwmixread = int(round(read_count * 100.0 / total_io)) if total_io > 0 else 50
+        rwmixread = int(round(read_count * 100.0 / total_io))
 
         # ── iodepth: from QD histogram P50 ──
         iodepth = 32  # default

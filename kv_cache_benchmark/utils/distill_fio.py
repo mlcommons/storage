@@ -23,52 +23,26 @@ Author: Hazem Awadallah, Kingston Digital <hazem_awadallah@kingston.com>
 License: Apache-2.0, donated to MLCommons
 """
 
-import re
 import sys
 import argparse
 from datetime import datetime
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 
+# Load the stdlib-only parser without importing the benchmark's optional dependencies.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'kv_cache'))
+from bpftrace_histogram import parse_histograms
+
+
 def parse_bpftrace_output(text: str) -> Dict:
-    """Parse bpftrace histogram output into structured dict."""
-    result = {}
-    current_hist = None
-
-    for line in text.split('\n'):
-        # Match histogram name: @histogram_name:
-        hist_match = re.match(r'^\s*@(\w+):\s*$', line)
-        if hist_match:
-            current_hist = hist_match.group(1)
-            result[current_hist] = []
-            continue
-
-        if current_hist is None:
-            continue
-
-        # Match numeric bucket: [low, high)  count  |@@@@|
-        m = re.match(r'^\[(\d+),\s*(\d+)\)\s+(\d+)\s+\|', line)
-        if m:
-            result[current_hist].append({
-                'low': int(m.group(1)),
-                'high': int(m.group(2)),
-                'count': int(m.group(3)),
-            })
-            continue
-
-        # Match K/M bucket: [1K, 2K)  count  |@@@@|
-        m = re.match(r'^\[(\d+)([KM]),\s*(\d+)([KM])\)\s+(\d+)\s+\|', line)
-        if m:
-            def to_val(n, s):
-                v = int(n)
-                return v * 1024 if s == 'K' else v * 1048576
-            result[current_hist].append({
-                'low': to_val(m.group(1), m.group(2)),
-                'high': to_val(m.group(3), m.group(4)),
-                'count': int(m.group(5)),
-            })
-
-    return result
+    return {
+        name: [
+            {'low': b['range_us'][0], 'high': b['range_us'][1], 'count': b['count']}
+            for b in histogram['buckets']
+        ]
+        for name, histogram in parse_histograms(text).items()
+    }
 
 
 def hist_percentile(buckets: List[Dict], pct: float) -> int:
@@ -121,7 +95,9 @@ def generate_fio(histograms: Dict, process_name: str = "") -> str:
     read_count = sum(b['count'] for b in read_bs)
     write_count = sum(b['count'] for b in write_bs)
     total_io = read_count + write_count
-    rwmixread = int(round(read_count * 100.0 / total_io)) if total_io > 0 else 50
+    if not total_io:
+        raise ValueError("No block-size samples to replay")
+    rwmixread = int(round(read_count * 100.0 / total_io))
 
     # ── iodepth from QD histogram P50 ──
     iodepth = 32
@@ -244,20 +220,11 @@ def main():
         print("Error: empty input", file=sys.stderr)
         sys.exit(1)
 
-    # Parse
-    histograms = parse_bpftrace_output(text)
-    if not histograms:
-        print("Error: no histograms found in input", file=sys.stderr)
-        sys.exit(1)
-
-    # Check for required histograms
-    has_bssplit = 'bssplit_read_kb' in histograms or 'bssplit_write_kb' in histograms
-    if not has_bssplit:
-        print("Error: no bssplit histograms found. Was storage_latency_stack.bt used?", file=sys.stderr)
-        sys.exit(1)
-
-    # Generate
-    fio_config = generate_fio(histograms, args.process)
+    try:
+        histograms = parse_bpftrace_output(text)
+        fio_config = generate_fio(histograms, args.process)
+    except ValueError as exc:
+        sys.exit(f"Error: {exc}")
 
     if args.stdout:
         print(fio_config)
