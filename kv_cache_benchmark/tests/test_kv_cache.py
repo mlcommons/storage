@@ -2530,6 +2530,18 @@ class TestThreeTierEvictionCascade:
         assert summary['tier_storage_write_bandwidth_gbps'] > 0, \
             "tier_storage_write_bandwidth_gbps is derived from the byte counter and must be non-zero"
 
+        assert len(cache.stats['gpu_read_latencies']) == cache.stats['offloads_cpu']
+        assert len(cache.stats['cpu_write_latencies']) == cache.stats['offloads_cpu']
+        assert len(cache.stats['cpu_read_latencies']) == cache.stats['offloads_storage']
+        for kind in ('', 'device_', 'host_'):
+            assert len(cache.stats[f'storage_write_{kind}latencies']) == cache.stats['offloads_storage']
+
+        criteria = {criterion['name']: criterion for criterion in summary['storage_health']['criteria']}
+        write = criteria['Storage Tier Write Device P95 < 500ms']
+        assert write['actual'] == pytest.approx(np.percentile(cache.stats['storage_write_device_latencies'], 95) * 1000)
+        assert 'CPU RAM P95 < 150ms' in criteria
+        assert not any(name.startswith('Storage Tier Read') for name in criteria)
+
         # --- Phase 3: Verify early keys were deleted from all tiers ---
         # With 50 entries and ~24 capacity, about half should be gone
         total_entries = len(cache.cache_entries)

@@ -377,6 +377,14 @@ class MultiTierCache:
         entries.sort(key=lambda x: (x[1]['last_access'], x[1].get('access_count', 0)))
         return entries
 
+    def _record_io_latency(self, tier: str, operation: str, timing: StorageBackend.IOTiming) -> None:
+        """Record a successful tier operation while holding stats_lock."""
+        name = 'storage' if tier == 'nvme' else tier
+        self.stats[f'{name}_{operation}_latencies'].append(timing.total)
+        if tier == 'nvme':
+            self.stats[f'storage_{operation}_device_latencies'].append(timing.device)
+            self.stats[f'storage_{operation}_host_latencies'].append(timing.host)
+
     def _demote_entry(self, key: str, from_tier: str, to_tier: str) -> Tuple[bool, float]:
         """Move a cache entry from one tier to a lower (slower) tier."""
         entry_lock = self._get_entry_lock(key)
@@ -409,6 +417,8 @@ class MultiTierCache:
 
                 with self.stats_lock:
                     self.stats['evictions'] += 1
+                    self._record_io_latency(from_tier, 'read', read_timing)
+                    self._record_io_latency(to_tier, 'write', write_timing)
 
                     # An eviction reads the entry out of from_tier and writes
                     # it into to_tier.  Track both so the per-tier byte counters
@@ -731,18 +741,13 @@ class MultiTierCache:
                 tier_stats_name = 'storage' if allocated_tier == 'nvme' else allocated_tier
 
                 self.stats[f'tier_{tier_stats_name}_kv_bytes_written'] += size_bytes
+                self._record_io_latency(allocated_tier, 'write', timing)
 
                 if allocated_tier == 'cpu':
                     self.stats['offloads_cpu'] += 1
-                    self.stats['cpu_write_latencies'].append(timing.total)
                 elif allocated_tier == 'nvme':
                     self.stats['offloads_storage'] += 1
-                    self.stats['storage_write_latencies'].append(timing.total)
-                    self.stats['storage_write_device_latencies'].append(timing.device)
-                    self.stats['storage_write_host_latencies'].append(timing.host)
                     self.stats['storage_tokens_processed'] += num_tokens
-                elif allocated_tier == 'gpu':
-                    self.stats['gpu_write_latencies'].append(timing.total)
 
             del data
             return True, allocated_tier, timing.total
@@ -826,19 +831,11 @@ class MultiTierCache:
                                        key=key, phase=phase.value.capitalize())
 
                 with self.stats_lock:
-                    if location == 'gpu':
-                        self.stats['gpu_read_latencies'].append(timing.total)
-                    elif location == 'cpu':
-                        self.stats['cpu_read_latencies'].append(timing.total)
-                    else:
-                        self.stats['storage_read_latencies'].append(timing.total)
-                        self.stats['storage_read_device_latencies'].append(timing.device)
-                        self.stats['storage_read_host_latencies'].append(timing.host)
-
-                        if self.model_config.kv_cache_size_per_token > 0:
-                            sharded_bytes_per_token = self.model_config.kv_cache_size_per_token / max(1, self.tensor_parallel)
-                            num_tokens = entry_size / sharded_bytes_per_token
-                            self.stats['storage_tokens_processed'] += num_tokens
+                    self._record_io_latency(location, 'read', timing)
+                    if location == 'nvme' and self.model_config.kv_cache_size_per_token > 0:
+                        sharded_bytes_per_token = self.model_config.kv_cache_size_per_token / max(1, self.tensor_parallel)
+                        num_tokens = entry_size / sharded_bytes_per_token
+                        self.stats['storage_tokens_processed'] += num_tokens
 
                 return location, timing.total
             except Exception as e:
