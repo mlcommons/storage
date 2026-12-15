@@ -1268,6 +1268,7 @@ This runs all test scenarios with default settings. Expect roughly 30 minutes fo
 **End-to-End Latency**: Total time from request submission to completion. This is what users experience.
 
 **Storage I/O Latency**: Time spent reading from and writing to storage tiers. This measures your hardware.
+Tier latency samples include reads and writes from eviction-driven demotion as well as direct cache I/O.
 
 **Queue Wait Time**: Time requests spend waiting before processing begins. If this dominates, your system is overloaded.
 
