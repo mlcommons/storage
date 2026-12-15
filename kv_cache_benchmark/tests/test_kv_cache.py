@@ -2224,9 +2224,8 @@ class TestTraceReplay:
             assert timestamps[i] > timestamps[i-1], \
                 f"Timestamp at index {i} ({timestamps[i]}) should be > {timestamps[i-1]}"
 
-    def test_replay_cycles_one_pass(self, trace_dir):
-        """With replay_cycles=1, generator should process all rows once then stop."""
-        import threading
+    def test_replay_cycles_one_pass(self, trace_dir, monkeypatch):
+        """A cycle queues all same-priority rows in trace order, even on a clock tie."""
         model_config = MODEL_CONFIGS['tiny-1b']
         bench = IntegratedBenchmark(
             model_config=model_config,
@@ -2244,24 +2243,20 @@ class TestTraceReplay:
         stop_event = threading.Event()
         bench.stop_event = stop_event
 
-        # Run generator in a thread
-        gen_thread = threading.Thread(
-            target=bench._generate_requests_from_trace,
-            args=(stop_event,),
-            daemon=True
-        )
-        gen_thread.start()
-        gen_thread.join(timeout=10)
+        with monkeypatch.context() as fixed_clock:
+            fixed_clock.setattr("time.time", lambda: 1.0)
+            fixed_clock.setattr("random.random", lambda: 0.0)
+            bench._generate_requests_from_trace(stop_event)
 
         # stop_event should have been set by the generator after 1 cycle
         assert stop_event.is_set(), "stop_event should be set after replay_cycles=1 completes"
 
         # Queue should have exactly 8 requests (5 + 3)
-        count = 0
+        request_ids = []
         while not bench.request_queue.empty():
-            bench.request_queue.get_nowait()
-            count += 1
-        assert count == 8, f"Expected 8 requests from 1 cycle, got {count}"
+            _, request = bench.request_queue.get_nowait()
+            request_ids.append(request.request_id)
+        assert request_ids == [f"trace_user_{i}_req_{i:04d}" for i in range(8)]
 
     def test_replay_cycles_two_passes(self, trace_dir):
         """With replay_cycles=2, generator should process all rows twice."""

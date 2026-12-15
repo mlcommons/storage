@@ -166,6 +166,7 @@ class IntegratedBenchmark:
         self.validator = ValidationEngine(validation_trace) if validation_trace else None
 
         self.request_queue = queue.PriorityQueue()
+        self._enqueue_sequence = 0
         self.request_counter = 0
         self.counter_lock = threading.Lock()
 
@@ -235,6 +236,12 @@ class IntegratedBenchmark:
 
         logger.info(f"Resolved {len(files)} BurstGPT trace file(s): {[os.path.basename(f) for f in files]}")
         return files
+
+    def _enqueue_request(self, request: InferenceRequest):
+        with self.counter_lock:
+            priority_tuple = (-QOS_PROFILES[request.qos_level].priority, self._enqueue_sequence)
+            self._enqueue_sequence += 1
+            self.request_queue.put((priority_tuple, request))
 
     def _burst_trace_iterator(self):
         """Streaming iterator that yields trace rows from each CSV file."""
@@ -316,8 +323,7 @@ class IntegratedBenchmark:
                     cache_key=f"{user_id}_req_{req_id:04d}"
                 )
 
-                priority_tuple = (-QOS_PROFILES[request.qos_level].priority, time.time())
-                self.request_queue.put((priority_tuple, request))
+                self._enqueue_request(request)
 
                 request_index += 1
                 rows_in_cycle += 1
@@ -404,8 +410,7 @@ class IntegratedBenchmark:
                 turn_number=turn['turn_number'] if self.enable_multi_turn else None
             )
 
-            priority_tuple = (-QOS_PROFILES[request.qos_level].priority, time.time())
-            self.request_queue.put((priority_tuple, request))
+            self._enqueue_request(request)
 
             turn_index += 1
 
@@ -421,10 +426,6 @@ class IntegratedBenchmark:
                 args=(self.rag_num_docs, stop_event),
                 daemon=True
             ).start()
-
-        def enqueue_request(request: InferenceRequest):
-            priority_tuple = (-QOS_PROFILES[request.qos_level].priority, time.time())
-            self.request_queue.put((priority_tuple, request))
 
         def user_worker(user: UserProfile):
             """Simulates an individual user generating traffic."""
@@ -486,7 +487,7 @@ class IntegratedBenchmark:
                     turn_number=turn_number
                 )
 
-                enqueue_request(request)
+                self._enqueue_request(request)
 
                 if self.rag_manager and random.random() < cfg('rag', 'request_probability', default=0.1):
                     doc_keys = list(self.rag_manager.documents.keys())
@@ -511,7 +512,7 @@ class IntegratedBenchmark:
                         qos_level=user.qos_level,
                         cache_key=f"rag_{doc_id}"
                     )
-                    enqueue_request(rag_request)
+                    self._enqueue_request(rag_request)
 
         for user in users:
             threading.Thread(target=user_worker, args=(user,), daemon=True).start()
