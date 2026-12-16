@@ -1859,7 +1859,7 @@ sharegpt:
 |-----------|---------|-------------|
 | `--dataset-path` | None | Path to ShareGPT JSON file |
 | `--max-conversations` | 500 | Limit conversations loaded |
-| `--replay-cycles` | 0 | Times to replay dataset (0 = infinite until duration) |
+| `--replay-cycles` | 0 | Times to replay the dataset (0 = infinite until duration). Finite replay drains submitted requests unless a duration or request limit stops the run first. |
 
 ---
 
@@ -1932,7 +1932,7 @@ kv-cache \
 | `--use-burst-trace` | False | Enable BurstGPT trace replay |
 | `--burst-trace-path` | `BurstGPT/data/BurstGPT_1.csv` | Path to trace file or directory |
 | `--trace-speedup` | 1.0 | Replay speed multiplier (0 = no delay) |
-| `--replay-cycles` | 0 | Times to replay trace (0 = infinite until duration) |
+| `--replay-cycles` | 0 | Times to replay the trace (0 = infinite until duration). Finite replay drains submitted requests unless a duration or request limit stops the run first. |
 
 **Speedup Examples:**
 | `--trace-speedup` | Behavior | Use Case |

@@ -20,6 +20,7 @@ This version tests kv-cache.py which includes:
 """
 
 import os
+import json
 import sys
 import time
 import argparse
@@ -2224,8 +2225,9 @@ class TestTraceReplay:
             assert timestamps[i] > timestamps[i-1], \
                 f"Timestamp at index {i} ({timestamps[i]}) should be > {timestamps[i-1]}"
 
-    def test_replay_cycles_one_pass(self, trace_dir):
-        """With replay_cycles=1, generator should process all rows once then stop."""
+    @pytest.mark.parametrize(("max_requests", "completed"), [(0, 8), (3, 3)])
+    def test_replay_cycles_one_pass(self, trace_dir, max_requests, completed):
+        """Drain a finite replay unless an explicit completion cap stops it."""
         import threading
         model_config = MODEL_CONFIGS['tiny-1b']
         bench = IntegratedBenchmark(
@@ -2239,6 +2241,7 @@ class TestTraceReplay:
             generation_mode=GenerationMode.NONE,
             trace_speedup=0,
             replay_cycles=1,
+            max_requests=max_requests,
         )
 
         stop_event = threading.Event()
@@ -2253,15 +2256,18 @@ class TestTraceReplay:
         gen_thread.start()
         gen_thread.join(timeout=10)
 
-        # stop_event should have been set by the generator after 1 cycle
-        assert stop_event.is_set(), "stop_event should be set after replay_cycles=1 completes"
+        assert not gen_thread.is_alive()
+        assert not stop_event.is_set(), "Exhaustion is not request completion"
 
-        # Queue should have exactly 8 requests (5 + 3)
-        count = 0
-        while not bench.request_queue.empty():
-            bench.request_queue.get_nowait()
-            count += 1
-        assert count == 8, f"Expected 8 requests from 1 cycle, got {count}"
+        worker = threading.Thread(target=bench.process_requests, args=(stop_event,), daemon=True)
+        worker.start()
+        try:
+            assert stop_event.wait(5), "Finite replay should stop after its queue drains"
+            assert bench.results['requests_completed'] == completed
+            assert bench.request_queue.qsize() == 8 - completed
+        finally:
+            stop_event.set()
+            worker.join(timeout=5)
 
     def test_replay_cycles_two_passes(self, trace_dir):
         """With replay_cycles=2, generator should process all rows twice."""
@@ -2291,12 +2297,32 @@ class TestTraceReplay:
         gen_thread.start()
         gen_thread.join(timeout=10)
 
-        assert stop_event.is_set()
+        assert not gen_thread.is_alive()
+        assert not stop_event.is_set()
         count = 0
         while not bench.request_queue.empty():
             bench.request_queue.get_nowait()
             count += 1
         assert count == 16, f"Expected 16 requests from 2 cycles, got {count}"
+
+    def test_sharegpt_finite_replay_drains(self, tmp_path):
+        dataset = tmp_path / "sharegpt.json"
+        dataset.write_text(json.dumps([{"conversations": [
+            {"from": "human", "value": "First prompt"},
+            {"from": "gpt", "value": "First response"},
+            {"from": "human", "value": "Second prompt"},
+            {"from": "gpt", "value": "Second response"},
+        ]}]), encoding="utf-8")
+        bench = IntegratedBenchmark(
+            model_config=MODEL_CONFIGS['tiny-1b'],
+            num_users=1,
+            gpu_memory_gb=0,
+            cpu_memory_gb=0.01,
+            duration_seconds=5,
+            dataset_path=str(dataset),
+            replay_cycles=2,
+        )
+        assert bench.run()['requests_completed'] == 4
 
     def test_total_tokens_tracked(self, benchmark_with_trace):
         """Total tokens from trace should be summed correctly."""

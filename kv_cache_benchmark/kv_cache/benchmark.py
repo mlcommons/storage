@@ -183,6 +183,7 @@ class IntegratedBenchmark:
             'seed': self.seed,
         }
         self.results_lock = threading.Lock()
+        self._replay_submission_count: Optional[int] = None
         self.stop_event: Optional[threading.Event] = None
         self.rag_ingest_done = threading.Event() if self.enable_rag else None
 
@@ -331,8 +332,7 @@ class IntegratedBenchmark:
                 if cycles_remaining == 0:
                     logger.info(f"Completed {self.replay_cycles} replay cycle(s). "
                                 f"Trace total_tokens sum: {trace_total_tokens_sum:,}")
-                    if self.stop_event:
-                        self.stop_event.set()
+                    self._finish_replay_submission(stop_event, request_index)
                     break
 
             prev_timestamp = None
@@ -348,6 +348,7 @@ class IntegratedBenchmark:
         conversation_iterator = iter(self.sharegpt_loader.iterate_conversations(shuffle=True))
         current_conversation = None
         turn_index = 0
+        requests_submitted = 0
         cycles_remaining = self.replay_cycles
 
         while not stop_event.is_set():
@@ -360,8 +361,7 @@ class IntegratedBenchmark:
                         cycles_remaining -= 1
                         if cycles_remaining == 0:
                             logger.info(f"Completed {self.replay_cycles} ShareGPT replay cycle(s).")
-                            if self.stop_event:
-                                self.stop_event.set()
+                            self._finish_replay_submission(stop_event, requests_submitted)
                             return
                     conversation_iterator = iter(self.sharegpt_loader.iterate_conversations(shuffle=True))
                     continue
@@ -407,10 +407,18 @@ class IntegratedBenchmark:
             priority_tuple = (-QOS_PROFILES[request.qos_level].priority, time.time())
             self.request_queue.put((priority_tuple, request))
 
+            requests_submitted += 1
             turn_index += 1
 
             if self.request_rate > 0:
                 time.sleep(1.0 / self.request_rate)
+
+    def _finish_replay_submission(self, stop_event: threading.Event, count: int) -> None:
+        """Stop on finite replay exhaustion only after submitted work completes."""
+        with self.results_lock:
+            self._replay_submission_count = count
+            if self.results['requests_completed'] >= count:
+                stop_event.set()
 
     def generate_requests(self, users: List[UserProfile], stop_event: threading.Event):
         """Generate requests concurrently for each simulated user."""
@@ -632,9 +640,15 @@ class IntegratedBenchmark:
                 self.results['storage_latencies'].append(storage_latency)
                 self.results['generation_latencies'].append(generation_latency)
 
-                if self.max_requests > 0 and self.results['requests_completed'] >= self.max_requests:
-                    if self.stop_event:
-                        self.stop_event.set()
+                completed = self.results['requests_completed']
+                if (
+                    (self.max_requests > 0 and completed >= self.max_requests)
+                    or (
+                        self._replay_submission_count is not None
+                        and completed >= self._replay_submission_count
+                    )
+                ):
+                    stop_event.set()
 
             self.qos_monitor.record_request(request)
 
