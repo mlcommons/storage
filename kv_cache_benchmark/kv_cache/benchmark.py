@@ -263,7 +263,6 @@ class IntegratedBenchmark:
         speedup = self.trace_speedup
         cycles_remaining = self.replay_cycles
         request_index = 0
-        prev_timestamp = None
         trace_total_tokens_sum = 0
 
         interactive_prob = cfg('qos_distribution', 'interactive_probability', default=0.15)
@@ -271,20 +270,19 @@ class IntegratedBenchmark:
 
         while not stop_event.is_set():
             rows_in_cycle = 0
+            prev_timestamp = None
+            deadline = 0.0
             for timestamp, context_tokens, generate_tokens, total_tokens in self._burst_trace_iterator():
                 if stop_event.is_set():
                     break
 
-                if prev_timestamp is not None and speedup > 0:
-                    delta = timestamp - prev_timestamp
-                    if delta > 0:
-                        sleep_time = delta / speedup
-                        remaining = sleep_time
-                        while remaining > 0 and not stop_event.is_set():
-                            chunk = min(remaining, 5.0)
-                            time.sleep(chunk)
-                            remaining -= chunk
-                        if stop_event.is_set():
+                if speedup > 0:
+                    if prev_timestamp is None:
+                        deadline = time.monotonic()
+                    else:
+                        deadline += max(0.0, timestamp - prev_timestamp) / speedup
+                        remaining = deadline - time.monotonic()
+                        if remaining > 0 and stop_event.wait(remaining):
                             break
                 prev_timestamp = timestamp
 
@@ -334,8 +332,6 @@ class IntegratedBenchmark:
                     if self.stop_event:
                         self.stop_event.set()
                     break
-
-            prev_timestamp = None
 
     def _generate_requests_from_dataset(self, stop_event: threading.Event):
         """Generates InferenceRequest objects from the loaded ShareGPT dataset."""

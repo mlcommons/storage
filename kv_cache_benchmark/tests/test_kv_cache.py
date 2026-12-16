@@ -2305,6 +2305,59 @@ class TestTraceReplay:
         # 120+240+360+480+600 + 180+300+420 = 2700
         assert expected_total == 2700
 
+    def test_trace_pacing_does_not_accumulate_producer_overhead(
+        self, benchmark_with_trace, monkeypatch
+    ):
+        bench = benchmark_with_trace
+        bench.trace_speedup = 10
+        bench.replay_cycles = 2
+        stop_event = threading.Event()
+        bench.stop_event = stop_event
+        now = 100.0
+        arrivals = []
+        put = bench.request_queue.put
+
+        def wait(seconds):
+            nonlocal now
+            now += seconds
+            return False
+
+        def enqueue(item):
+            nonlocal now
+            arrivals.append(now)
+            now += 0.25
+            put(item)
+
+        monkeypatch.setattr(time, "monotonic", lambda: now)
+        monkeypatch.setattr(time, "sleep", wait)
+        monkeypatch.setattr(stop_event, "wait", wait)
+        monkeypatch.setattr(bench.request_queue, "put", enqueue)
+        bench._generate_requests_from_trace(stop_event)
+
+        assert arrivals == [
+            100, 101, 102, 103, 104, 105, 106, 107,
+            107.25, 108.25, 109.25, 110.25, 111.25, 112.25, 113.25, 114.25,
+        ]
+
+    def test_trace_pacing_stops_before_enqueue_when_wait_is_cancelled(
+        self, benchmark_with_trace, monkeypatch
+    ):
+        bench = benchmark_with_trace
+        bench.trace_speedup = 1
+        stop_event = threading.Event()
+
+        def cancel_wait(seconds):
+            assert seconds == pytest.approx(10)
+            stop_event.set()
+            return True
+
+        monkeypatch.setattr(time, "monotonic", lambda: 100.0)
+        monkeypatch.setattr(stop_event, "wait", cancel_wait)
+        bench._generate_requests_from_trace(stop_event)
+
+        assert stop_event.is_set()
+        assert bench.request_counter == 1
+
     def test_trace_speedup_zero_no_sleep(self, trace_dir):
         """trace_speedup=0 should skip all timestamp delays (fast)."""
         import threading
