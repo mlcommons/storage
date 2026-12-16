@@ -1116,6 +1116,10 @@ The benchmark reads only the `Request tokens` and `Response tokens` columns. Row
 
 ### Basic BurstGPT Invocation
 
+For positive replay speeds, each cycle schedules requests against monotonic
+deadlines. Time spent reading and enqueueing one request does not push back
+later deadlines; a late request is enqueued without an additional wait.
+
 ```bash
 python3 kv-cache.py \
     --config config.yaml \
